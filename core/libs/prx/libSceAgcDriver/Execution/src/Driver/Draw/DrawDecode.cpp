@@ -116,6 +116,11 @@ void DecodeGraphicsPrograms(DrawDecode& decoded, const QueueState& queue, const 
     const bool pixelSkipped = Graphics::PixelProgramSkipped(queue);
     const auto prepare = [&](std::uint64_t address, std::uint8_t type, Stage stage, std::uint32_t rsrc2, std::uint32_t userDataBase) {
         const bool nullPixel = stage == Stage::Fragment && (address == 0 || pixelSkipped);
+        if (address == 0 && stage != Stage::Fragment) {
+            // Diagnostic (NHL 27, 12.12.2026): a graphics stage without a program address.
+            std::fprintf(stderr, "[draw-decode] stage %d type %u has program address 0 (rsrc2 reg 0x%x, user data 0x%x)\n",
+                         static_cast<int>(stage), static_cast<unsigned>(type), rsrc2, userDataBase);
+        }
         if (nullPixel) address = NullPixelProgramAddress();
         const auto program = ProgramSnapshot(registry, address, {type});
         const auto& snapshot = *program;

@@ -574,14 +574,20 @@ void testHullHalves() {
     check(scratch[4].value == static_cast<std::uint32_t>(address >> 8u) && scratch[5].value == (0xab00u | static_cast<std::uint32_t>((address >> 40u) & 0xffu)), "hull local program address does not point at the front half");
     check(backSh[4].value == 0u, "hull fusion wrote the back half's registers");
     const auto backBefore = backSh;
-    // NHL 27 fuses hull halves without scratch: the fused registers go to a host-owned table, the back half stays.
+    // NHL 27 fuses hull halves without scratch and then binds the back half: the fusion lands in the back registers.
+    // A back table outside guest-writable memory (this host vector) keeps the fusion in the library's own table.
     Shader hostFused{};
     check(sceAgcFuseShaderHalves_0200(&hostFused, &front, &back, nullptr) == 0, "hull fusion without scratch failed");
-    check(hostFused.sh_registers != nullptr && hostFused.sh_registers != back.sh_registers && hostFused.user_data == nullptr && hostFused.type == fused.type, "hull fusion without scratch did not get its own registers");
+    check(hostFused.user_data == nullptr && hostFused.type == fused.type, "hull fusion without scratch has the wrong header");
+    const bool backWritable = hostFused.sh_registers == back.sh_registers;
     check(std::memcmp(hostFused.sh_registers, scratch.data(), backSh.size() * sizeof(ShaderRegister)) == 0, "hull fusion without scratch differs from the fusion into scratch");
-    check(std::memcmp(backSh.data(), backBefore.data(), backSh.size() * sizeof(ShaderRegister)) == 0, "hull fusion without scratch wrote the back half");
+    if (!backWritable) check(std::memcmp(backSh.data(), backBefore.data(), backSh.size() * sizeof(ShaderRegister)) == 0, "hull fusion wrote back registers it reported as not writable");
+    const auto fusedBack = backSh;
     Shader hostAgain{};
-    check(sceAgcFuseShaderHalves_0200(&hostAgain, &front, &back, nullptr) == 0 && hostAgain.sh_registers == hostFused.sh_registers, "repeated hull fusion without scratch built a second table");
+    check(sceAgcFuseShaderHalves_0200(&hostAgain, &front, &back, nullptr) == 0, "repeated hull fusion without scratch failed");
+    check(hostAgain.sh_registers == hostFused.sh_registers, "repeated hull fusion without scratch moved its registers");
+    check(std::memcmp(backSh.data(), fusedBack.data(), backSh.size() * sizeof(ShaderRegister)) == 0, "repeated hull fusion without scratch changed the back half again");
+    backSh = backBefore;
     Shader refused{};
     Shader noFrontSpecials = front;
     noFrontSpecials.specials = nullptr;

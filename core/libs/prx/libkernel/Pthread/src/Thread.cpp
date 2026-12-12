@@ -442,6 +442,19 @@ static void SetStackFromHost(PthreadPrivate* thread) {
     if (start >= high) throw std::runtime_error("The host thread stack holds no whole guest page");
     thread->stackAddress = reinterpret_cast<void*>(start);
     thread->stackSize = static_cast<std::size_t>(high - start);
+#ifdef _WIN32
+    {
+        // Diagnostic (NHL 27, 12.12.2026): stacks of adopted host threads the guest sees, and whether all of it is committed.
+        static std::atomic<unsigned> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+            bool committed = false;
+            try { committed = CommittedReadWrite(start, high); } catch (...) {}
+            std::fprintf(stderr, "[adopt-stack] host thread %lu stack [0x%llx, 0x%llx) %llu KiB, fully committed %d\n",
+                         static_cast<unsigned long>(GetCurrentThreadId()), static_cast<unsigned long long>(start),
+                         static_cast<unsigned long long>(high), static_cast<unsigned long long>((high - start) / 1024), committed ? 1 : 0);
+        }
+    }
+#endif
 }
 
 static bool CurrentStack(std::uintptr_t* low, std::uintptr_t* high) {
@@ -1089,6 +1102,17 @@ static void finishThread(PthreadPrivate* self, void* retval) {
 #endif
 }
 
+#ifdef _WIN32
+// A joinable thread's stack stays valid until it is joined or detached, as on the console (and with POSIX threads),
+// but Windows frees a thread's stack as soon as the host thread returns. NHL 27's heartbeat thread walks the stacks
+// of the threads it knows, including GameInputThread after it ended and before it was joined, and faulted in the freed
+// stack (12.12.2026, app.exe+0x15c14f0). The ended host thread therefore waits on its own stack until join or detach.
+static void HoldStackUntilCollected(PthreadPrivate* self) {
+    std::unique_lock<std::mutex> lk(self->_join_mtx);
+    while (!self->_detached && !self->_joined.load(std::memory_order_acquire)) self->_join_cv.Wait(lk);
+}
+#endif
+
 bool ThreadCancel::Requested() {
     return CurrentGuestState().current && !CurrentGuestState().exiting && CurrentGuestState().cancelState == GUEST_CANCEL_ENABLE && CurrentGuestState().current->cancelPending.load();
 }
@@ -1363,6 +1387,17 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
     auto guest = std::move(args->guest);
     args.reset();
     RunThread(std::move(guest));
+    {
+        // Diagnostic (NHL 27, 12.12.2026): guest threads ending; Windows frees the stack when the host thread returns.
+        static std::atomic<unsigned> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 400) {
+            const auto low = reinterpret_cast<std::uintptr_t>(self->stackAddress);
+            std::fprintf(stderr, "[thread-end] '%s' stack [0x%llx, 0x%llx) detached %d joined %d\n", self->name.c_str(),
+                         static_cast<unsigned long long>(low), static_cast<unsigned long long>(low + self->stackSize),
+                         self->_detached ? 1 : 0, self->_joined.load(std::memory_order_relaxed) ? 1 : 0);
+        }
+    }
+    HoldStackUntilCollected(self);
     CurrentGuestState().current = nullptr;
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
     ReleaseThread(self);
@@ -1608,6 +1643,8 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
         thread->_joining = false;
         if (thread->_joined.exchange(true, std::memory_order_acq_rel)) return SCE_KERNEL_ERROR_ESRCH;
     }
+    // Wakes the ended host thread that holds its stack until the join (HoldStackUntilCollected).
+    thread->_join_cv.NotifyAll();
 #ifdef _WIN32
     if (WaitForSingleObject(thread->nativeHandle, INFINITE) != WAIT_OBJECT_0)
         throw std::system_error(GetLastError(), std::system_category(), "Joining guest thread");
@@ -1640,6 +1677,7 @@ int APS5_VABI scePthreadDetach(Pthread thread) {
     }
     registered.unlock();
 #ifdef _WIN32
+    thread->_join_cv.NotifyAll();
     ReleaseThread(thread);
 #else
     if (const int result = pthread_detach(thread->hostThread); result != 0)
@@ -1660,6 +1698,12 @@ void APS5_VABI scePthreadExit(void* retval) {
     CurrentGuestState().current = nullptr;
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
 #ifdef _WIN32
+    {
+        const auto low = reinterpret_cast<std::uintptr_t>(self->stackAddress);
+        std::fprintf(stderr, "[thread-end] '%s' (scePthreadExit) stack [0x%llx, 0x%llx) detached %d\n", self->name.c_str(),
+                     static_cast<unsigned long long>(low), static_cast<unsigned long long>(low + self->stackSize), self->_detached ? 1 : 0);
+    }
+    HoldStackUntilCollected(self);
     ReleaseThread(self);
     _endthreadex(0);
 #else

@@ -1289,6 +1289,11 @@ std::string verify(std::uintptr_t address, std::size_t bytes, bool writable) {
 void CheckRange(const void* pointer, std::size_t bytes, std::size_t alignment, bool writable) {
     require(alignment != 0, "zero guest memory alignment");
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    if (address == 0 || address % alignment != 0) {
+        // Diagnostic (NHL 27, 12.12.2026): which check refused which address.
+        std::fprintf(stderr, "[check-range] null or misaligned address 0x%llx bytes 0x%zx alignment %zu from +0x%llx\n",
+                     static_cast<unsigned long long>(address), bytes, alignment, ModuleOffset(__builtin_return_address(0)));
+    }
     require(address != 0 && address % alignment == 0, "null or misaligned address");
     require(bytes <= std::numeric_limits<std::uintptr_t>::max() - address, "address range overflow");
     const auto reason = verify(address, bytes, writable);

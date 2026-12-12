@@ -18,9 +18,11 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <span>
 #include <stdexcept>
@@ -312,6 +314,17 @@ int main(int argc, char** argv) {
     }
     int failures = 0;
     for (std::size_t i = 1; i < arguments.size(); ++i) {
+        // Local diagnostic (12.12.2026): --raw <file> disassembles raw RDNA code bytes read from guest memory.
+        if (arguments[i] == "--raw" && i + 1 < arguments.size()) {
+            std::ifstream file(paths[++i], std::ios::binary);
+            std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            std::vector<std::uint32_t> words(bytes.size() / 4);
+            std::memcpy(words.data(), bytes.data(), words.size() * 4);
+            const auto program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(words);
+            for (const auto& instruction : program.instructions)
+                std::printf("%04x raw=%08x %s\n", instruction.programCounter, instruction.rawWords[0], ShaderRecompiler::RdnaInstructionToString(instruction).c_str());
+            continue;
+        }
         if (arguments[i] == "--gcn") {
             ShaderRecompiler::SetGcnGuestShaders(true);
             continue;

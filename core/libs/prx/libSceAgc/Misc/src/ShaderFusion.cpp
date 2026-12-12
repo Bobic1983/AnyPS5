@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -354,16 +355,19 @@ int FuseGeometryHalves(Shader* fused_result, const Shader* front, const Shader* 
     return 0;
 }
 
-// NHL 27 (PPSA34063) fuses hull halves with a null scratch pointer (seen 12.12.2026 in the main menu, about 10 min
-// after boot), so the console accepts it. Refusing it was this library's own choice (PR #16334, "not measured on the
-// console"); writing into the back half's register table would change the caller's const input. A null scratch
-// therefore gets a host-owned register table per (front, back, input registers), like the fused geometry programs:
-// built once, never freed, and not rewritten while another thread may use it.
+// NHL 27 (PPSA34063) fuses hull halves with a null scratch pointer (seen 12.12.2026 in the main menu), so the console
+// accepts it; refusing it was this library's own choice (PR #16334, "not measured on the console"). The title then
+// binds the BACK half's own registers, not fused_result: with the back registers unchanged its SPI_SHADER_PGM_LO_LS
+// stays 0 and the driver reads a shader at address 0 (12.12.2026, register dump in the log). A null scratch therefore
+// means: fuse into the back half's register table in place. The fusion is computed once per (front, back, input
+// registers) into a host-owned table and copied over the back registers; a later call that finds the back registers
+// already holding that result does not fuse them a second time.
 struct HostHullTable {
     std::vector<ShaderRegister> registers;
 };
 std::mutex HostHullTablesMutex;
 std::map<std::vector<std::uint8_t>, HostHullTable> HostHullTables;
+std::map<const Shader*, std::vector<ShaderRegister>> HostHullWritten;
 
 // The caller holds HostHullTablesMutex until a fresh table is filled.
 ShaderRegister* HostHullRegisters(const Shader* front, const Shader* back, bool& fresh) {
@@ -402,15 +406,48 @@ int APS5_VABI sceAgcFuseShaderHalves_0200(Shader* fused_result, const Shader* fr
     *fused_result = *back;
     fused_result->type = static_cast<std::uint8_t>(ShaderBinaryType::Hs);
     std::unique_lock<std::mutex> hostLock;
+    const std::size_t backBytes = std::size_t{back->num_sh_registers} * sizeof(ShaderRegister);
+    // Null scratch: copy the fused table over the back half's registers (see HostHullTables).
+    const auto writeBack = [&](const ShaderRegister* table) {
+        auto* target = const_cast<ShaderRegister*>(back->sh_registers);
+        const GuestArena::HostWrite guard(target, backBytes);
+        if (guard.Open() && GuestWritable_nid_no_patch(target, backBytes)) {
+            std::memcpy(target, table, backBytes);
+            HostHullWritten[back].assign(table, table + back->num_sh_registers);
+            fused_result->sh_registers = target;
+        } else {
+            static bool reported = false;
+            if (!reported) {
+                reported = true;
+                std::fprintf(stderr, "[fuse] hull back registers at %p are not writable; the fused registers stay in a host table\n",
+                             static_cast<const void*>(back->sh_registers));
+            }
+        }
+    };
     if (scratch_mem != nullptr) {
         auto* regs = static_cast<ShaderRegister*>(scratch_mem);
         std::memcpy(regs, back->sh_registers, std::size_t{back->num_sh_registers} * sizeof(ShaderRegister));
         fused_result->sh_registers = regs;
     } else {
         hostLock = std::unique_lock<std::mutex>(HostHullTablesMutex);
+        const auto written = HostHullWritten.find(back);
+        if (written != HostHullWritten.end() && written->second.size() == back->num_sh_registers &&
+            std::memcmp(written->second.data(), back->sh_registers, backBytes) == 0) {
+            fused_result->sh_registers = const_cast<ShaderRegister*>(back->sh_registers);
+            fused_result->user_data = nullptr;
+            return 0;
+        }
         bool fresh = false;
         fused_result->sh_registers = HostHullRegisters(front, back, fresh);
+        static std::size_t logged = 0;
+        if (fresh && logged < 16) {
+            ++logged;
+            std::fprintf(stderr, "[fuse] hull halves without scratch: front %p (code %p) back %p (code %p), %u registers in host table %p\n",
+                         static_cast<const void*>(front), front->code, static_cast<const void*>(back), back->code,
+                         static_cast<unsigned>(back->num_sh_registers), static_cast<void*>(fused_result->sh_registers));
+        }
         if (!fresh) {
+            writeBack(fused_result->sh_registers);
             fused_result->user_data = nullptr;
             return 0;
         }
@@ -441,6 +478,27 @@ int APS5_VABI sceAgcFuseShaderHalves_0200(Shader* fused_result, const Shader* fr
     loRegister.value = static_cast<std::uint32_t>(address >> 8u);
     hiRegister.value = (hiRegister.value & 0xffffff00u) | static_cast<std::uint32_t>((address >> 40u) & 0xffu);
     fused_result->user_data = nullptr;
+    if (scratch_mem == nullptr) writeBack(fused);
+    // Diagnostic (NHL 27, 12.12.2026): the registers of the first hull fusions, front, back and result.
+    static std::size_t dumped = 0;
+    if (dumped < 6) {
+        ++dumped;
+        const auto dump = [](const char* what, const ShaderRegister* regs, std::uint32_t count) {
+            std::string line;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                char text[32];
+                std::snprintf(text, sizeof(text), " %03x=%08x", regs[i].offset, regs[i].value);
+                line += text;
+            }
+            std::fprintf(stderr, "[fuse-regs] %s (%u):%s\n", what, count, line.c_str());
+        };
+        std::fprintf(stderr, "[fuse-regs] scratch %p front %p type %u code %p back %p type %u code %p result type %u code %p\n", scratch_mem,
+                     static_cast<const void*>(front), front->type, front->code, static_cast<const void*>(back), back->type, back->code,
+                     fused_result->type, fused_result->code);
+        dump("front", front->sh_registers, front->num_sh_registers);
+        dump("back", back->sh_registers, back->num_sh_registers);
+        dump("result", fused, fusedCount);
+    }
     return 0;
 }
 

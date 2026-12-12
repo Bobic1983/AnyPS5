@@ -354,6 +354,37 @@ int FuseGeometryHalves(Shader* fused_result, const Shader* front, const Shader* 
     return 0;
 }
 
+// NHL 27 (PPSA34063) fuses hull halves with a null scratch pointer (seen 12.12.2026 in the main menu, about 10 min
+// after boot), so the console accepts it. Refusing it was this library's own choice (PR #16334, "not measured on the
+// console"); writing into the back half's register table would change the caller's const input. A null scratch
+// therefore gets a host-owned register table per (front, back, input registers), like the fused geometry programs:
+// built once, never freed, and not rewritten while another thread may use it.
+struct HostHullTable {
+    std::vector<ShaderRegister> registers;
+};
+std::mutex HostHullTablesMutex;
+std::map<std::vector<std::uint8_t>, HostHullTable> HostHullTables;
+
+// The caller holds HostHullTablesMutex until a fresh table is filled.
+ShaderRegister* HostHullRegisters(const Shader* front, const Shader* back, bool& fresh) {
+    std::vector<std::uint8_t> key;
+    const auto frontAddress = reinterpret_cast<std::uintptr_t>(front);
+    const auto backAddress = reinterpret_cast<std::uintptr_t>(back);
+    const auto frontCode = reinterpret_cast<std::uintptr_t>(front->code);
+    AppendBytes(key, &frontAddress, sizeof(frontAddress));
+    AppendBytes(key, &backAddress, sizeof(backAddress));
+    AppendBytes(key, &frontCode, sizeof(frontCode));
+    AppendBytes(key, front->sh_registers, std::size_t{front->num_sh_registers} * sizeof(ShaderRegister));
+    AppendBytes(key, back->sh_registers, std::size_t{back->num_sh_registers} * sizeof(ShaderRegister));
+    auto found = HostHullTables.find(key);
+    fresh = found == HostHullTables.end();
+    if (fresh) {
+        HostHullTable table{std::vector<ShaderRegister>(back->sh_registers, back->sh_registers + back->num_sh_registers)};
+        found = HostHullTables.emplace(std::move(key), std::move(table)).first;
+    }
+    return found->second.registers.data();
+}
+
 }
 
 extern "C" {
@@ -368,13 +399,21 @@ int APS5_VABI sceAgcFuseShaderHalves_0200(Shader* fused_result, const Shader* fr
         return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
     }
     if (isGs) return FuseGeometryHalves(fused_result, front, back, scratch_mem);
-    if (scratch_mem == nullptr) Fail("sceAgcFuseShaderHalves_0200", "hull halves need fused shader memory");
     *fused_result = *back;
     fused_result->type = static_cast<std::uint8_t>(ShaderBinaryType::Hs);
+    std::unique_lock<std::mutex> hostLock;
     if (scratch_mem != nullptr) {
         auto* regs = static_cast<ShaderRegister*>(scratch_mem);
         std::memcpy(regs, back->sh_registers, std::size_t{back->num_sh_registers} * sizeof(ShaderRegister));
         fused_result->sh_registers = regs;
+    } else {
+        hostLock = std::unique_lock<std::mutex>(HostHullTablesMutex);
+        bool fresh = false;
+        fused_result->sh_registers = HostHullRegisters(front, back, fresh);
+        if (!fresh) {
+            fused_result->user_data = nullptr;
+            return 0;
+        }
     }
     ShaderRegister* fused = fused_result->sh_registers;
     const std::uint32_t fusedCount = fused_result->num_sh_registers;
